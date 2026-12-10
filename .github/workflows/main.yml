@@ -1,5 +1,5 @@
 
-name: Preparar base reducida SUNAT
+name: Publicar base reducida SUNAT
 
 on:
   workflow_dispatch:
@@ -7,10 +7,10 @@ on:
     - cron: '0 13 5 * *'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  preparar:
+  publicar:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -22,20 +22,20 @@ jobs:
             "https://www2.sunat.gob.pe/padron_reducido_ruc.zip" \
             -o /tmp/padron_sunat.zip
 
-      - name: Crear y medir los 100 grupos
+      - name: Generar los 100 archivos reducidos
         run: |
           python - <<'PY'
           import zipfile
           import os
+          from contextlib import ExitStack
 
           origen = "/tmp/padron_sunat.zip"
           carpeta = "/tmp/padron_reducido"
           os.makedirs(carpeta, exist_ok=True)
 
-          cantidades = {}
-          invalidos = 0
           total = 0
-          ejemplos_invalidos = []
+          validos = 0
+          invalidos = 0
 
           with zipfile.ZipFile(origen, "r") as z:
               nombres = [
@@ -47,90 +47,91 @@ jobs:
               if not nombres:
                   raise Exception("No se encontro el TXT de SUNAT")
 
-              with z.open(nombres[0]) as txt:
-                  encabezado = txt.readline()
+              with ExitStack() as stack:
+                  archivos = {}
 
-                  for numero, linea in enumerate(txt, start=2):
-                      fila = linea.decode("latin-1").rstrip("\r\n")
-
-                      if not fila:
-                          continue
-
-                      total += 1
-                      campos = fila.split("|")
-
-                      if len(campos) < 2:
-                          invalidos += 1
-                          if len(ejemplos_invalidos) < 5:
-                              ejemplos_invalidos.append(
-                                  f"Fila {numero}: cantidad de campos insuficiente"
-                              )
-                          continue
-
-                      ruc = campos[0].strip()
-                      razon = campos[1].strip()
-
-                      if len(ruc) != 11 or not ruc.isdigit() or not razon:
-                          invalidos += 1
-                          if len(ejemplos_invalidos) < 5:
-                              ejemplos_invalidos.append(
-                                  f"Fila {numero}: RUC o razon social no valido"
-                              )
-                          continue
-
-                      grupo = ruc[-2:]
+                  for i in range(100):
+                      grupo = f"{i:02d}"
                       ruta = os.path.join(carpeta, grupo + ".txt")
+                      archivos[grupo] = stack.enter_context(
+                          open(ruta, "w", encoding="utf-8")
+                      )
+                      archivos[grupo].write("RUC|RAZON_SOCIAL\n")
 
-                      if grupo not in cantidades:
-                          cantidades[grupo] = 0
-                          with open(ruta, "w", encoding="utf-8") as f:
-                              f.write("RUC|RAZON_SOCIAL\n")
+                  with z.open(nombres[0]) as txt:
+                      txt.readline()
 
-                      with open(ruta, "a", encoding="utf-8") as f:
-                          f.write(ruc + "|" + razon + "\n")
+                      for linea in txt:
+                          fila = linea.decode("latin-1").rstrip("\r\n")
+                          if not fila:
+                              continue
 
-                      cantidades[grupo] += 1
+                          total += 1
+                          campos = fila.split("|")
 
-          tamanos = []
-          for grupo in cantidades:
-              ruta = os.path.join(carpeta, grupo + ".txt")
-              tamanos.append((os.path.getsize(ruta), grupo, cantidades[grupo]))
+                          if len(campos) < 2:
+                              invalidos += 1
+                              continue
 
-          tamanos.sort(reverse=True)
+                          ruc = campos[0].strip()
+                          razon = campos[1].strip()
 
-          print("")
-          print("========== RESULTADO DE DISTRIBUCION ==========")
+                          if (
+                              len(ruc) != 11
+                              or not ruc.isdigit()
+                              or not razon
+                          ):
+                              invalidos += 1
+                              continue
+
+                          grupo = ruc[-2:]
+                          archivos[grupo].write(ruc + "|" + razon + "\n")
+                          validos += 1
+
+          archivos = [
+              os.path.join(carpeta, f"{i:02d}.txt")
+              for i in range(100)
+          ]
+
+          if validos == 0 or not all(os.path.exists(p) for p in archivos):
+              raise Exception("La base reducida no esta completa")
+
+          tamanos = [os.path.getsize(p) for p in archivos]
+          total_mb = sum(tamanos) / 1024 / 1024
+          maximo_mb = max(tamanos) / 1024 / 1024
+
           print("REGISTROS REVISADOS:", total)
+          print("REGISTROS VALIDOS:", validos)
           print("REGISTROS INVALIDOS:", invalidos)
-          print("GRUPOS CREADOS:", len(cantidades))
-          print("REGISTROS DISTRIBUIDOS:", sum(cantidades.values()))
+          print("ARCHIVOS GENERADOS:", len(archivos))
+          print("TAMAÑO TOTAL MB:", round(total_mb, 2))
+          print("ARCHIVO MAS GRANDE MB:", round(maximo_mb, 2))
 
-          print("")
-          print("CINCO GRUPOS MAS GRANDES:")
+          if maximo_mb >= 50:
+              raise Exception("Un archivo supera el limite de seguridad")
 
-          for bytes_, grupo, cantidad in tamanos[:5]:
-              print(
-                  grupo,
-                  "| REGISTROS:", cantidad,
-                  "| TAMAÑO MB:", round(bytes_ / 1024 / 1024, 2)
-              )
-
-          print("")
-          print("GRUPOS MAS PEQUEÑOS:")
-
-          for bytes_, grupo, cantidad in tamanos[-5:]:
-              print(
-                  grupo,
-                  "| REGISTROS:", cantidad,
-                  "| TAMAÑO MB:", round(bytes_ / 1024 / 1024, 2)
-              )
-
-          for ejemplo in ejemplos_invalidos:
-              print("REGISTRO INVALIDO:", ejemplo)
-
-          print("")
-          print("DISTRIBUCION FINALIZADA")
+          print("BASE REDUCIDA GENERADA CORRECTAMENTE")
           PY
+
+      - name: Publicar archivos en GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+
+          TAG="padron-sunat"
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "Padron reducido SUNAT" \
+              --notes "Base publica reducida: RUC y razon social."
+          fi
+
+          gh release upload "$TAG" \
+            /tmp/padron_reducido/*.txt \
+            --clobber
+
+          echo "PUBLICACION COMPLETADA"
 
          
            
