@@ -1,5 +1,5 @@
 
-name: Validar padron completo SUNAT
+name: Preparar base reducida SUNAT
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  validar:
+  preparar:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -22,81 +22,117 @@ jobs:
             "https://www2.sunat.gob.pe/padron_reducido_ruc.zip" \
             -o /tmp/padron_sunat.zip
 
-          ls -lh /tmp/padron_sunat.zip
-
-      - name: Validar todos los registros del padron
+      - name: Crear y medir los 100 grupos
         run: |
           python - <<'PY'
           import zipfile
+          import os
 
-          ruta = "/tmp/padron_sunat.zip"
+          origen = "/tmp/padron_sunat.zip"
+          carpeta = "/tmp/padron_reducido"
+          os.makedirs(carpeta, exist_ok=True)
 
-          total = 0
-          validos = 0
+          cantidades = {}
           invalidos = 0
-          ejemplos = []
+          total = 0
+          ejemplos_invalidos = []
 
-          with zipfile.ZipFile(ruta, "r") as archivo:
+          with zipfile.ZipFile(origen, "r") as z:
               nombres = [
-                  n for n in archivo.namelist()
+                  n for n in z.namelist()
                   if "padron_reducido_ruc" in n.lower()
                   and n.lower().endswith(".txt")
               ]
 
               if not nombres:
-                  raise Exception("No se encontro el archivo TXT del padron.")
+                  raise Exception("No se encontro el TXT de SUNAT")
 
-              nombre = nombres[0]
-              print("ARCHIVO:", nombre)
-
-              with archivo.open(nombre) as txt:
-                  encabezado = txt.readline().decode("latin-1").strip()
-                  print("ENCABEZADOS:", encabezado)
+              with z.open(nombres[0]) as txt:
+                  encabezado = txt.readline()
 
                   for numero, linea in enumerate(txt, start=2):
-                      contenido = linea.decode("latin-1").rstrip("\r\n")
+                      fila = linea.decode("latin-1").rstrip("\r\n")
 
-                      if not contenido:
+                      if not fila:
                           continue
 
                       total += 1
-                      campos = contenido.split("|")
+                      campos = fila.split("|")
 
                       if len(campos) < 2:
                           invalidos += 1
+                          if len(ejemplos_invalidos) < 5:
+                              ejemplos_invalidos.append(
+                                  f"Fila {numero}: cantidad de campos insuficiente"
+                              )
                           continue
 
                       ruc = campos[0].strip()
-                      razon_social = campos[1].strip()
+                      razon = campos[1].strip()
 
-                      if len(ruc) == 11 and ruc.isdigit() and razon_social:
-                          validos += 1
-
-                          if len(ejemplos) < 5:
-                              ejemplos.append((ruc, razon_social))
-                      else:
+                      if len(ruc) != 11 or not ruc.isdigit() or not razon:
                           invalidos += 1
+                          if len(ejemplos_invalidos) < 5:
+                              ejemplos_invalidos.append(
+                                  f"Fila {numero}: RUC o razon social no valido"
+                              )
+                          continue
 
-                      if total % 1000000 == 0:
-                          print("REGISTROS REVISADOS:", total)
+                      grupo = ruc[-2:]
+                      ruta = os.path.join(carpeta, grupo + ".txt")
+
+                      if grupo not in cantidades:
+                          cantidades[grupo] = 0
+                          with open(ruta, "w", encoding="utf-8") as f:
+                              f.write("RUC|RAZON_SOCIAL\n")
+
+                      with open(ruta, "a", encoding="utf-8") as f:
+                          f.write(ruc + "|" + razon + "\n")
+
+                      cantidades[grupo] += 1
+
+          tamanos = []
+          for grupo in cantidades:
+              ruta = os.path.join(carpeta, grupo + ".txt")
+              tamanos.append((os.path.getsize(ruta), grupo, cantidades[grupo]))
+
+          tamanos.sort(reverse=True)
 
           print("")
-          print("========== RESULTADO FINAL ==========")
-          print("TOTAL DE REGISTROS:", total)
-          print("REGISTROS VALIDOS:", validos)
+          print("========== RESULTADO DE DISTRIBUCION ==========")
+          print("REGISTROS REVISADOS:", total)
           print("REGISTROS INVALIDOS:", invalidos)
-          print("")
-          print("EJEMPLOS DE RUC Y RAZON SOCIAL:")
-
-          for ruc, razon in ejemplos:
-              print(ruc + "|" + razon)
-
-          if validos == 0:
-              raise Exception("No se encontraron registros validos.")
+          print("GRUPOS CREADOS:", len(cantidades))
+          print("REGISTROS DISTRIBUIDOS:", sum(cantidades.values()))
 
           print("")
-          print("VALIDACION COMPLETA FINALIZADA")
+          print("CINCO GRUPOS MAS GRANDES:")
+
+          for bytes_, grupo, cantidad in tamanos[:5]:
+              print(
+                  grupo,
+                  "| REGISTROS:", cantidad,
+                  "| TAMAÑO MB:", round(bytes_ / 1024 / 1024, 2)
+              )
+
+          print("")
+          print("GRUPOS MAS PEQUEÑOS:")
+
+          for bytes_, grupo, cantidad in tamanos[-5:]:
+              print(
+                  grupo,
+                  "| REGISTROS:", cantidad,
+                  "| TAMAÑO MB:", round(bytes_ / 1024 / 1024, 2)
+              )
+
+          for ejemplo in ejemplos_invalidos:
+              print("REGISTRO INVALIDO:", ejemplo)
+
+          print("")
+          print("DISTRIBUCION FINALIZADA")
           PY
 
+
+         
            
 
