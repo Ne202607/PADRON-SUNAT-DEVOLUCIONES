@@ -1,62 +1,102 @@
 
-name: Inspeccionar estructura padron SUNAT
+name: Validar padron completo SUNAT
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 13 5 * *"
+    - cron: '0 13 5 * *'
 
 permissions:
   contents: read
 
 jobs:
-  inspeccionar:
+  validar:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Descargar padron oficial SUNAT
         run: |
           set -e
-          curl --fail --location --retry 3 \
-            --output /tmp/padron_sunat.zip \
-            https://www2.sunat.gob.pe/padron_reducido_ruc.zip
+          curl -L --fail --retry 3 \
+            "https://www2.sunat.gob.pe/padron_reducido_ruc.zip" \
+            -o /tmp/padron_sunat.zip
 
-      - name: Inspeccionar primeras filas del padron
+          ls -lh /tmp/padron_sunat.zip
+
+      - name: Validar todos los registros del padron
         run: |
           python - <<'PY'
           import zipfile
 
           ruta = "/tmp/padron_sunat.zip"
 
+          total = 0
+          validos = 0
+          invalidos = 0
+          ejemplos = []
+
           with zipfile.ZipFile(ruta, "r") as archivo:
-              nombre = next(
-                  (n for n in archivo.namelist()
-                   if "padron_reducido_ruc" in n.lower() and n.lower().endswith(".txt")),
-                  None
-              )
+              nombres = [
+                  n for n in archivo.namelist()
+                  if "padron_reducido_ruc" in n.lower()
+                  and n.lower().endswith(".txt")
+              ]
 
-              if not nombre:
-                  raise Exception("No se encontró el archivo TXT del padrón.")
+              if not nombres:
+                  raise Exception("No se encontro el archivo TXT del padron.")
 
+              nombre = nombres[0]
               print("ARCHIVO:", nombre)
 
               with archivo.open(nombre) as txt:
-                  for numero in range(1, 6):
-                      linea = txt.readline()
+                  encabezado = txt.readline().decode("latin-1").strip()
+                  print("ENCABEZADOS:", encabezado)
 
-                      if not linea:
-                          break
+                  for numero, linea in enumerate(txt, start=2):
+                      contenido = linea.decode("latin-1").rstrip("\r\n")
 
-                      texto = linea.decode("latin-1").rstrip("\r\n")
+                      if not contenido:
+                          continue
 
-                      print(f"\nFILA {numero}:")
-                      print(texto[:1500])
+                      total += 1
+                      campos = contenido.split("|")
 
-                      print("Cantidad de campos separados por |:", texto.count("|") + 1)
-                      print("Cantidad de campos separados por ;:", texto.count(";") + 1)
-                      print("Cantidad de campos separados por tabulador:", texto.count("\t") + 1)
+                      if len(campos) < 2:
+                          invalidos += 1
+                          continue
 
-          print("\nINSPECCION FINALIZADA")
+                      ruc = campos[0].strip()
+                      razon_social = campos[1].strip()
+
+                      if len(ruc) == 11 and ruc.isdigit() and razon_social:
+                          validos += 1
+
+                          if len(ejemplos) < 5:
+                              ejemplos.append((ruc, razon_social))
+                      else:
+                          invalidos += 1
+
+                      if total % 1000000 == 0:
+                          print("REGISTROS REVISADOS:", total)
+
+          print("")
+          print("========== RESULTADO FINAL ==========")
+          print("TOTAL DE REGISTROS:", total)
+          print("REGISTROS VALIDOS:", validos)
+          print("REGISTROS INVALIDOS:", invalidos)
+          print("")
+          print("EJEMPLOS DE RUC Y RAZON SOCIAL:")
+
+          for ruc, razon in ejemplos:
+              print(ruc + "|" + razon)
+
+          if validos == 0:
+              raise Exception("No se encontraron registros validos.")
+
+          print("")
+          print("VALIDACION COMPLETA FINALIZADA")
           PY
+
+           
 
