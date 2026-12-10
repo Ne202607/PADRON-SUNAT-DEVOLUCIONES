@@ -1,1 +1,48 @@
 
+name: Verificar padron SUNAT
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 13 5 * *"
+
+permissions:
+  contents: read
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Descargar padron oficial SUNAT
+        run: |
+          set -e
+          curl --fail --location --retry 3 \
+            --output /tmp/padron_sunat.zip \
+            https://www2.sunat.gob.pe/padron_reducido_ruc.zip
+
+      - name: Verificar archivo ZIP
+        run: |
+          python - <<'PY'
+          import os
+          import zipfile
+
+          ruta = "/tmp/padron_sunat.zip"
+          tamano = os.path.getsize(ruta)
+
+          print("Descarga completada.")
+          print(f"Tamaño descargado: {tamano:,} bytes")
+
+          with zipfile.ZipFile(ruta, "r") as archivo:
+              for elemento in archivo.infolist():
+                  print("Archivo:", elemento.filename)
+                  print("Tamaño descomprimido:", elemento.file_size)
+
+              nombres = archivo.namelist()
+              if not any("padron_reducido_ruc" in n.lower() for n in nombres):
+                  raise Exception("No se encontró el archivo esperado del padrón RUC.")
+
+          print("VERIFICACION CORRECTA")
+          PY
+
