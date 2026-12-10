@@ -15,13 +15,22 @@ jobs:
     timeout-minutes: 60
 
     steps:
+      # 1. Preparar el repositorio
+      - name: Descargar repositorio GitHub
+        uses: actions/checkout@v4
+
+      # 2. Descargar el padron oficial
       - name: Descargar padron oficial SUNAT
         run: |
           set -e
+
           curl -L --fail --retry 3 \
             "https://www2.sunat.gob.pe/padron_reducido_ruc.zip" \
             -o /tmp/padron_sunat.zip
 
+          echo "DESCARGA SUNAT COMPLETADA"
+
+      # 3. Extraer solamente RUC y razon social
       - name: Generar los 100 archivos reducidos
         run: |
           python - <<'PY'
@@ -31,6 +40,7 @@ jobs:
 
           origen = "/tmp/padron_sunat.zip"
           carpeta = "/tmp/padron_reducido"
+
           os.makedirs(carpeta, exist_ok=True)
 
           total = 0
@@ -38,6 +48,7 @@ jobs:
           invalidos = 0
 
           with zipfile.ZipFile(origen, "r") as z:
+
               nombres = [
                   n for n in z.namelist()
                   if "padron_reducido_ruc" in n.lower()
@@ -48,21 +59,34 @@ jobs:
                   raise Exception("No se encontro el TXT de SUNAT")
 
               with ExitStack() as stack:
+
                   archivos = {}
 
                   for i in range(100):
                       grupo = f"{i:02d}"
-                      ruta = os.path.join(carpeta, grupo + ".txt")
+                      ruta = os.path.join(
+                          carpeta, grupo + ".txt"
+                      )
+
                       archivos[grupo] = stack.enter_context(
                           open(ruta, "w", encoding="utf-8")
                       )
-                      archivos[grupo].write("RUC|RAZON_SOCIAL\n")
+
+                      archivos[grupo].write(
+                          "RUC|RAZON_SOCIAL\n"
+                      )
 
                   with z.open(nombres[0]) as txt:
+
+                      # Omitir encabezado original
                       txt.readline()
 
                       for linea in txt:
-                          fila = linea.decode("latin-1").rstrip("\r\n")
+
+                          fila = linea.decode(
+                              "latin-1"
+                          ).rstrip("\r\n")
+
                           if not fila:
                               continue
 
@@ -85,34 +109,48 @@ jobs:
                               continue
 
                           grupo = ruc[-2:]
-                          archivos[grupo].write(ruc + "|" + razon + "\n")
+
+                          archivos[grupo].write(
+                              ruc + "|" + razon + "\n"
+                          )
+
                           validos += 1
 
-          archivos = [
+          # 4. Comprobar los 100 archivos
+          rutas = [
               os.path.join(carpeta, f"{i:02d}.txt")
               for i in range(100)
           ]
 
-          if validos == 0 or not all(os.path.exists(p) for p in archivos):
-              raise Exception("La base reducida no esta completa")
+          if not all(os.path.isfile(p) for p in rutas):
+              raise Exception("Faltan archivos de la base reducida")
 
-          tamanos = [os.path.getsize(p) for p in archivos]
+          tamanos = [
+              os.path.getsize(p) for p in rutas
+          ]
+
           total_mb = sum(tamanos) / 1024 / 1024
           maximo_mb = max(tamanos) / 1024 / 1024
 
+          print("")
+          print("========== RESULTADO FINAL ==========")
           print("REGISTROS REVISADOS:", total)
           print("REGISTROS VALIDOS:", validos)
           print("REGISTROS INVALIDOS:", invalidos)
-          print("ARCHIVOS GENERADOS:", len(archivos))
+          print("ARCHIVOS GENERADOS:", len(rutas))
           print("TAMAÑO TOTAL MB:", round(total_mb, 2))
           print("ARCHIVO MAS GRANDE MB:", round(maximo_mb, 2))
 
+          if validos == 0:
+              raise Exception("No hay registros validos")
+
           if maximo_mb >= 50:
-              raise Exception("Un archivo supera el limite de seguridad")
+              raise Exception("Un archivo supera 50 MB")
 
           print("BASE REDUCIDA GENERADA CORRECTAMENTE")
           PY
 
+      # 5. Publicar los 100 archivos
       - name: Publicar archivos en GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -121,17 +159,33 @@ jobs:
 
           TAG="padron-sunat"
 
+          echo "COMPROBANDO RELEASE..."
+
           if ! gh release view "$TAG" >/dev/null 2>&1; then
+
+            echo "CREANDO RELEASE..."
+
             gh release create "$TAG" \
               --title "Padron reducido SUNAT" \
-              --notes "Base publica reducida: RUC y razon social."
+              --notes "Base reducida oficial SUNAT. Contiene RUC y razon social."
+
           fi
+
+          echo "PUBLICANDO LOS 100 ARCHIVOS..."
 
           gh release upload "$TAG" \
             /tmp/padron_reducido/*.txt \
             --clobber
 
+          echo "VERIFICANDO PUBLICACION..."
+
+          gh release view "$TAG" --json assets \
+            --jq '.assets | length'
+
           echo "PUBLICACION COMPLETADA"
+
+
+         
 
 
          
