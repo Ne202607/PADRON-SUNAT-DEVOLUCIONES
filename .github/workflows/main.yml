@@ -3,8 +3,10 @@ name: Publicar base reducida SUNAT
 
 on:
   workflow_dispatch:
+
   schedule:
-    - cron: '0 13 5 * *'
+    # Todos los días a las 08:00 a. m. de Perú
+    - cron: '0 13 * * *'
 
 permissions:
   contents: write
@@ -15,24 +17,30 @@ jobs:
     timeout-minutes: 60
 
     steps:
+
       # 1. Preparar el repositorio
       - name: Descargar repositorio GitHub
         uses: actions/checkout@v4
 
-      # 2. Descargar el padron oficial
+      # 2. Descargar el padron oficial SUNAT
       - name: Descargar padron oficial SUNAT
         run: |
-          set -e
+          set -euo pipefail
 
-          curl -L --fail --retry 3 \
+          curl -L --fail --retry 3 --retry-delay 5 \
             "https://www2.sunat.gob.pe/padron_reducido_ruc.zip" \
             -o /tmp/padron_sunat.zip
 
+          # Comprobar que el ZIP sea valido
+          unzip -t /tmp/padron_sunat.zip
+
           echo "DESCARGA SUNAT COMPLETADA"
 
-      # 3. Extraer solamente RUC y razon social
+      # 3. Generar los 100 archivos reducidos
       - name: Generar los 100 archivos reducidos
         run: |
+          set -euo pipefail
+
           python - <<'PY'
           import zipfile
           import os
@@ -56,20 +64,29 @@ jobs:
               ]
 
               if not nombres:
-                  raise Exception("No se encontro el TXT de SUNAT")
+                  raise Exception(
+                      "No se encontro el TXT de SUNAT"
+                  )
 
               with ExitStack() as stack:
 
                   archivos = {}
 
                   for i in range(100):
+
                       grupo = f"{i:02d}"
+
                       ruta = os.path.join(
-                          carpeta, grupo + ".txt"
+                          carpeta,
+                          grupo + ".txt"
                       )
 
                       archivos[grupo] = stack.enter_context(
-                          open(ruta, "w", encoding="utf-8")
+                          open(
+                              ruta,
+                              "w",
+                              encoding="utf-8"
+                          )
                       )
 
                       archivos[grupo].write(
@@ -91,6 +108,7 @@ jobs:
                               continue
 
                           total += 1
+
                           campos = fila.split("|")
 
                           if len(campos) < 2:
@@ -108,6 +126,8 @@ jobs:
                               invalidos += 1
                               continue
 
+                          # Distribuir por los dos ultimos
+                          # digitos del RUC
                           grupo = ruc[-2:]
 
                           archivos[grupo].write(
@@ -118,12 +138,19 @@ jobs:
 
           # 4. Comprobar los 100 archivos
           rutas = [
-              os.path.join(carpeta, f"{i:02d}.txt")
+              os.path.join(
+                  carpeta,
+                  f"{i:02d}.txt"
+              )
               for i in range(100)
           ]
 
-          if not all(os.path.isfile(p) for p in rutas):
-              raise Exception("Faltan archivos de la base reducida")
+          if not all(
+              os.path.isfile(p) for p in rutas
+          ):
+              raise Exception(
+                  "Faltan archivos de la base reducida"
+              )
 
           tamanos = [
               os.path.getsize(p) for p in rutas
@@ -131,6 +158,22 @@ jobs:
 
           total_mb = sum(tamanos) / 1024 / 1024
           maximo_mb = max(tamanos) / 1024 / 1024
+
+          # Verificar que todos tengan encabezado
+          for ruta in rutas:
+
+              with open(
+                  ruta,
+                  "r",
+                  encoding="utf-8"
+              ) as f:
+
+                  encabezado = f.readline().strip()
+
+                  if encabezado != "RUC|RAZON_SOCIAL":
+                      raise Exception(
+                          "Encabezado incorrecto: " + ruta
+                      )
 
           print("")
           print("========== RESULTADO FINAL ==========")
@@ -142,20 +185,42 @@ jobs:
           print("ARCHIVO MAS GRANDE MB:", round(maximo_mb, 2))
 
           if validos == 0:
-              raise Exception("No hay registros validos")
+              raise Exception(
+                  "No hay registros validos"
+              )
 
           if maximo_mb >= 50:
-              raise Exception("Un archivo supera 50 MB")
+              raise Exception(
+                  "Un archivo supera 50 MB"
+              )
 
-          print("BASE REDUCIDA GENERADA CORRECTAMENTE")
+          if len(rutas) != 100:
+              raise Exception(
+                  "La base no contiene 100 archivos"
+              )
+
+          print(
+              "BASE REDUCIDA GENERADA CORRECTAMENTE"
+          )
           PY
 
-      # 5. Publicar los 100 archivos
+      # 5. Verificar GitHub CLI
+      - name: Verificar acceso a GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          gh auth status
+
+          echo "ACCESO A GITHUB CORRECTO"
+
+      # 6. Publicar los 100 archivos
       - name: Publicar archivos en GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
+          set -euo pipefail
 
           TAG="padron-sunat"
 
@@ -171,6 +236,18 @@ jobs:
 
           fi
 
+          echo "COMPROBANDO CANTIDAD DE ARCHIVOS..."
+
+          CANTIDAD=$(find /tmp/padron_reducido \
+            -maxdepth 1 \
+            -type f \
+            -name '*.txt' | wc -l)
+
+          if [ "$CANTIDAD" -ne 100 ]; then
+            echo "ERROR: Se esperaban 100 archivos"
+            exit 1
+          fi
+
           echo "PUBLICANDO LOS 100 ARCHIVOS..."
 
           gh release upload "$TAG" \
@@ -179,15 +256,18 @@ jobs:
 
           echo "VERIFICANDO PUBLICACION..."
 
-          gh release view "$TAG" --json assets \
-            --jq '.assets | length'
+          PUBLICADOS=$(gh release view "$TAG" \
+            --json assets \
+            --jq '[.assets[] | select(.name | test("^[0-9]{2}\\.txt$"))] | length')
 
+          echo "ARCHIVOS PUBLICADOS: $PUBLICADOS"
+
+          if [ "$PUBLICADOS" -ne 100 ]; then
+            echo "ERROR: La publicacion no contiene los 100 archivos"
+            exit 1
+          fi
+
+          echo "=================================="
           echo "PUBLICACION COMPLETADA"
-
-
-         
-
-
-         
-           
-
+          echo "PADRON SUNAT ACTUALIZADO"
+          echo "=================================="
